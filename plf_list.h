@@ -1398,6 +1398,7 @@ private:
 					}
 					catch (...)
 					{
+						last_endpoint = NULL; // prevent reset from trying to destroy the unconstructed element above
 						reset();
 						throw;
 					}
@@ -1488,6 +1489,7 @@ private:
 
 	void fill(const element_type &element, group_size_type number_of_elements, const node_pointer_type position)
 	{
+		const node_pointer_type starting_point = last_endpoint;
 		position->previous->next = last_endpoint;
 		groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements + number_of_elements);
 		node_pointer_type previous = position->previous;
@@ -1510,8 +1512,9 @@ private:
 					catch (...)
 					{
 						previous->next = position;
-						position->previous = --previous;
-						groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements - (number_of_elements - (last_endpoint - position)));
+						position->previous = previous;
+						groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(last_endpoint - groups.last_endpoint_group->nodes); // This should work because when fill() is called, all erased nodes have already been reused.
+						total_size += last_endpoint - starting_point; // add elements constructed before throw
 						throw;
 					}
 				#else
@@ -1532,6 +1535,7 @@ private:
 	template <class iterator_type>
 	void range_fill(iterator_type &it, group_size_type number_of_elements, const node_pointer_type position)
 	{
+		const node_pointer_type starting_point = last_endpoint;
 		position->previous->next = last_endpoint;
 		groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements + number_of_elements);
 		node_pointer_type previous = position->previous;
@@ -1554,8 +1558,9 @@ private:
 					catch (...)
 					{
 						previous->next = position;
-						position->previous = --previous;
-						groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements - (number_of_elements - (last_endpoint - position)));
+						position->previous = previous;
+						groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(last_endpoint - groups.last_endpoint_group->nodes);
+						total_size += last_endpoint - starting_point;
 						throw;
 					}
 				#else
@@ -1668,7 +1673,6 @@ public:
 			if (--remainder == 0) return return_iterator;
 		}
 
-		total_size += remainder;
 
 		// then use up remainder of last_endpoint_group:
 		const group_size_type remaining_nodes_in_group = static_cast<group_size_type>(groups.last_endpoint_group->beyond_end - last_endpoint);
@@ -1679,10 +1683,12 @@ public:
 			{
 				fill(element, remaining_nodes_in_group, position.node_pointer);
 				remainder -= remaining_nodes_in_group;
+				total_size += remaining_nodes_in_group;
 			}
 			else
 			{
 				fill(element, static_cast<group_size_type>(remainder), position.node_pointer);
+				total_size += remainder;
 				return return_iterator;
 			}
 		}
@@ -1698,10 +1704,12 @@ public:
 			{
 				fill(element, group_size, position.node_pointer);
 				remainder -= group_size;
+				total_size += group_size;
 			}
 			else
 			{
 				fill(element, static_cast<group_size_type>(remainder), position.node_pointer);
+				total_size += remainder;
 				break;
 			}
 		}
