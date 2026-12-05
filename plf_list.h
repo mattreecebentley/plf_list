@@ -1363,7 +1363,32 @@ private:
 				const group_pointer_type node_group = groups.get_nearest_freelist_group((it.node_pointer != end_iterator.node_pointer) ? it.node_pointer : end_node.previous);
 				const node_pointer_type selected_node = node_group->free_list_head;
 				const node_pointer_type previous = node_group->free_list_head->previous;
-				PLF_CONSTRUCT_NODE(selected_node, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
+
+				#ifndef PLF_EXCEPTIONS_SUPPORT
+					PLF_CONSTRUCT_NODE(selected_node, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
+				#else
+					#ifdef PLF_TYPE_TRAITS_SUPPORT
+						if PLF_CONSTEXPR (std::is_nothrow_constructible<node>::value && std::is_nothrow_constructible<element_type, PLF_NOTHROW_TEST_TYPE>::value)
+						{
+							PLF_CONSTRUCT_NODE(selected_node, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
+						}
+						else
+					#endif
+					{
+						const node_pointer_type next = selected_node->next;
+
+						try
+						{
+							PLF_CONSTRUCT_NODE(selected_node, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
+						}
+						catch (...)
+						{
+							selected_node->next = next;
+							selected_node->previous = previous;
+							throw;
+						}
+					}
+				#endif
 
 				node_group->free_list_head = previous;
 				++(node_group->number_of_elements);
