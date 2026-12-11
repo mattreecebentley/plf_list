@@ -37,6 +37,7 @@
 #endif
 
 
+#include <functional> // std::equal_to
 #include <cstring> // memmove, memcpy
 #include <cassert> // assert
 #include <limits>   // std::numeric_limits
@@ -1082,8 +1083,13 @@ public:
 
 	// Range constructor:
 
+
 	template<typename iterator_type>
-	list(const typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type &first, const iterator_type &last, const allocator_type &alloc = allocator_type()):
+	#ifdef PLF_TYPE_TRAITS_SUPPORT
+		list(const typename plf::enable_if<!std::numeric_limits<typename std::decay<iterator_type>::type>::is_integer, iterator_type>::type &first, const iterator_type &last, const allocator_type &alloc = allocator_type()):
+	#else
+		list(const typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type &first, const iterator_type &last, const allocator_type &alloc = allocator_type()):
+	#endif
 		allocator_type(alloc),
 		groups(alloc),
 		end_node(node_pointer_type(reinterpret_cast<node *>(&end_node)), node_pointer_type(reinterpret_cast<node *>(&end_node))),
@@ -1368,7 +1374,7 @@ private:
 					PLF_CONSTRUCT_NODE(selected_node, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
 				#else
 					#ifdef PLF_TYPE_TRAITS_SUPPORT
-						if PLF_CONSTEXPR (std::is_nothrow_constructible<node>::value && std::is_nothrow_constructible<element_type, PLF_NOTHROW_TEST_TYPE>::value)
+						if PLF_CONSTEXPR (std::is_nothrow_constructible<node_pointer_type>::value && std::is_nothrow_constructible<element_type, PLF_NOTHROW_TEST_TYPE>::value)
 						{
 							PLF_CONSTRUCT_NODE(selected_node, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
 						}
@@ -1410,7 +1416,7 @@ private:
 				PLF_CONSTRUCT_NODE(last_endpoint++, end_iterator.node_pointer, end_iterator.node_pointer, PLF_EMPLACE_OBJECT);
 			#else
 				#ifdef PLF_TYPE_TRAITS_SUPPORT
-					if PLF_CONSTEXPR (std::is_nothrow_constructible<node>::value && std::is_nothrow_constructible<element_type, PLF_NOTHROW_TEST_TYPE>::value)
+					if PLF_CONSTEXPR (std::is_nothrow_constructible<node_pointer_type>::value && std::is_nothrow_constructible<element_type, PLF_NOTHROW_TEST_TYPE>::value)
 					{
 						PLF_CONSTRUCT_NODE(last_endpoint++, end_iterator.node_pointer, end_iterator.node_pointer, PLF_EMPLACE_OBJECT);
 					}
@@ -1747,7 +1753,11 @@ public:
 	// Range insert
 
 	template <class iterator_type>
-	iterator insert(const const_iterator position, typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#ifdef PLF_TYPE_TRAITS_SUPPORT
+		iterator insert(const const_iterator position, typename plf::enable_if<!std::numeric_limits<typename std::decay<iterator_type>::type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#else
+		iterator insert(const const_iterator position, typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#endif
 	{
 		return range_insert(position, static_cast<size_type>(std::distance(first, last)), first);
 	}
@@ -2863,7 +2873,11 @@ public:
 
 
  	template <class iterator_type>
- 	void assign(typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#ifdef PLF_TYPE_TRAITS_SUPPORT
+	 	void assign(typename plf::enable_if<!std::numeric_limits<typename std::decay<iterator_type>::type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#else
+	 	void assign(typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#endif
 	{
 		range_assign(first, std::distance(first, last));
 	}
@@ -3690,6 +3704,7 @@ namespace std
 
 #ifdef PLF_LIST_DEFINES
 	#include "plf_tools_undef.h"
+	#undef PLF_LIST_DEFINES
 #endif
 
 
