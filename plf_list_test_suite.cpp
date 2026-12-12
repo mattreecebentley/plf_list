@@ -943,7 +943,7 @@ int main()
 				sslist1.push_back(small_struct_non_trivial(counter));
 			}
 
-			unsigned int size = sslist1.size();
+			unsigned int size = static_cast<unsigned int>(sslist1.size());
 			failpass("Non-trivial insert test", size == 50);
 
 			for (plf::list<small_struct_non_trivial>::iterator it = sslist1.begin(); it != sslist1.end();)
@@ -1543,86 +1543,88 @@ int main()
 			list2.clear();
 
 
-			test_counter = 0;
+			#ifdef PLF_VARIADICS_SUPPORT
+				test_counter = 0;
 
-			for (unsigned int counter = 0; counter != 500; ++counter)
-			{
-				list1.emplace_back(1);
-				list2.emplace_front(1);
-				test_counter += 2;
-
-				for (counter2 = 0; counter2 != 50; ++counter2)
+				for (unsigned int counter = 0; counter != 500; ++counter)
 				{
-					if ((rand() & 7) == 0)
+					list1.emplace_back(1);
+					list2.emplace_front(1);
+					test_counter += 2;
+
+					for (counter2 = 0; counter2 != 50; ++counter2)
 					{
-						list1.emplace_back(counter2);
-						++test_counter;
+						if ((rand() & 7) == 0)
+						{
+							list1.emplace_back(counter2);
+							++test_counter;
+						}
+
+						if ((rand() & 15) == 0)
+						{
+							list2.emplace_back(counter2);
+							++test_counter;
+						}
 					}
 
-					if ((rand() & 15) == 0)
+					for (plf::list<int>::iterator it = list1.begin(); it != list1.end();)
 					{
-						list2.emplace_back(counter2);
-						++test_counter;
+						if ((rand() & 7) == 0)
+						{
+							list1.insert(it, 13);
+							++test_counter;
+						}
+
+						if ((rand() & 3) == 0)
+						{
+							it = list1.erase(it);
+							--test_counter;
+						}
+						else
+						{
+							++it;
+						}
+					}
+
+
+					for (plf::list<int>::iterator it = --list2.end(); it != list2.begin();)
+					{
+						if ((rand() & 7) == 0)
+						{
+							list2.insert(it, 13);
+							++test_counter;
+						}
+
+						if ((rand() & 7) == 0)
+						{
+							it = list2.erase(it);
+							--test_counter;
+						}
+
+						--it;
+					}
+
+
+					list2.splice(++list2.begin(), list1);
+					test_counter -= static_cast<int>(list2.remove(1));
+
+					unsigned int size_counter = 0;
+
+					for (plf::list<int>::iterator it = list2.begin(); it != list2.end(); ++it)
+					{
+						++size_counter;
+					}
+
+					if (size_counter != list2.size())
+					{
+						printf("Failing at counter == %u\n", counter);
+						getchar();
+						abort();
 					}
 				}
 
-				for (plf::list<int>::iterator it = list1.begin(); it != list1.end();)
-				{
-					if ((rand() & 7) == 0)
-					{
-						list1.insert(it, 13);
-						++test_counter;
-					}
-
-					if ((rand() & 3) == 0)
-					{
-						it = list1.erase(it);
-						--test_counter;
-					}
-					else
-					{
-						++it;
-					}
-				}
-
-
-				for (plf::list<int>::iterator it = --list2.end(); it != list2.begin();)
-				{
-					if ((rand() & 7) == 0)
-					{
-						list2.insert(it, 13);
-						++test_counter;
-					}
-
-					if ((rand() & 7) == 0)
-					{
-						it = list2.erase(it);
-						--test_counter;
-					}
-
-					--it;
-				}
-
-
-				list2.splice(++list2.begin(), list1);
-				test_counter -= static_cast<int>(list2.remove(1));
-
-				unsigned int size_counter = 0;
-
-				for (plf::list<int>::iterator it = list2.begin(); it != list2.end(); ++it)
-				{
-					++size_counter;
-				}
-
-				if (size_counter != list2.size())
-				{
-					printf("Failing at counter == %u\n", counter);
-					getchar();
-					abort();
-				}
-			}
-
-			failpass("Erase and insert randomly + splicing test", test_counter == static_cast<int>(list2.size()));
+				failpass("Erase and insert randomly + splicing test", test_counter == static_cast<int>(list2.size()));
+			#endif
 		}
 		#endif
 
