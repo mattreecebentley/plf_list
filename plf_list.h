@@ -941,7 +941,19 @@ public:
 		total_size(0),
 		node_allocator_pair(0, *this)
 	{
-		range_insert(end_iterator, source.total_size, source.begin_iterator);
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			try
+			{
+				range_insert(end_iterator, source.total_size, source.begin_iterator);
+			}
+			catch(...)
+			{
+				reset();
+				throw;
+			}
+		#else
+			range_insert(end_iterator, source.total_size, source.begin_iterator);
+		#endif
 	}
 
 
@@ -962,7 +974,19 @@ public:
 		total_size(0),
 		node_allocator_pair(0, alloc)
 	{
-		range_insert(end_iterator, source.total_size, source.begin_iterator);
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			try
+			{
+				range_insert(end_iterator, source.total_size, source.begin_iterator);
+			}
+			catch(...)
+			{
+				reset();
+				throw;
+			}
+		#else
+			range_insert(end_iterator, source.total_size, source.begin_iterator);
+		#endif
 	}
 
 
@@ -1059,7 +1083,19 @@ public:
 		total_size(0),
 		node_allocator_pair(0, alloc)
 	{
-		insert(end_iterator, fill_number, element);
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			try
+			{
+				insert(end_iterator, fill_number, element);
+			}
+			catch(...)
+			{
+				reset();
+				throw;
+			}
+		#else
+			insert(end_iterator, fill_number, element);
+		#endif
 	}
 
 
@@ -1076,7 +1112,19 @@ public:
 		total_size(0),
 		node_allocator_pair(0, alloc)
 	{
-		insert(end_iterator, fill_number, element_type());
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			try
+			{
+				insert(end_iterator, fill_number, element_type());
+			}
+			catch(...)
+			{
+				reset();
+				throw;
+			}
+		#else
+			insert(end_iterator, fill_number, element_type());
+		#endif
 	}
 
 
@@ -1099,7 +1147,19 @@ public:
 		total_size(0),
 		node_allocator_pair(0, alloc)
 	{
-		insert<iterator_type>(end_iterator, first, last);
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			try
+			{
+				insert<iterator_type>(end_iterator, first, last);
+			}
+			catch(...)
+			{
+				reset();
+				throw;
+			}
+		#else
+			insert<iterator_type>(end_iterator, first, last);
+		#endif
 	}
 
 
@@ -1117,7 +1177,19 @@ public:
 			total_size(0),
 			node_allocator_pair(0, alloc)
 		{
-			range_insert(end_iterator, static_cast<size_type>(element_list.size()), element_list.begin());
+			#ifdef PLF_EXCEPTIONS_SUPPORT
+				try
+				{
+					range_insert(end_iterator, static_cast<size_type>(element_list.size()), element_list.begin());
+				}
+				catch(...)
+				{
+					reset();
+					throw;
+				}
+			#else
+				range_insert(end_iterator, static_cast<size_type>(element_list.size()), element_list.begin());
+			#endif
 		}
 
 	#endif
@@ -1137,7 +1209,19 @@ public:
 			total_size(0),
 			node_allocator_pair(0, alloc)
 		{
-			range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+			#ifdef PLF_EXCEPTIONS_SUPPORT
+				try
+				{
+					range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+				}
+				catch(...)
+				{
+					reset();
+					throw;
+				}
+			#else
+				range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+			#endif
 		}
 	#endif
 
@@ -1677,6 +1761,18 @@ private:
 
 
 
+	template <class iterator_type>
+	iterator range_insert_slow (const const_iterator position, iterator_type first, const iterator_type last) // for input-only ranges
+	{
+		if (first == last) return end_iterator;
+		const iterator return_iterator = insert(position, *first++);
+		for (; first != last; ++first) insert(position, *first);
+		return return_iterator;
+	}
+
+
+
+
 public:
 
 	// Fill insert
@@ -1759,7 +1855,16 @@ public:
 		iterator insert(const const_iterator position, typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
 	#endif
 	{
-		return range_insert(position, static_cast<size_type>(std::distance(first, last)), first);
+		#if defined(PLF_TYPE_TRAITS_SUPPORT) && defined(PLF_VARIADICS_SUPPORT)
+			if PLF_CONSTEXPR (!is_input_only_iterator<iterator_type>)
+			{
+				return range_insert(position, static_cast<size_type>(std::distance(first, last)), first);
+			}
+			else
+		#endif
+		{
+			return range_insert_slow(position, first, last);
+		}
 	}
 
 
@@ -1770,7 +1875,16 @@ public:
 		template <class iterator_type>
 		iterator insert (const const_iterator position, const std::move_iterator<iterator_type> first, const std::move_iterator<iterator_type> last)
 		{
-			return range_insert(position, static_cast<size_type>(std::distance(first.base(),last.base())), first);
+			#if defined(PLF_TYPE_TRAITS_SUPPORT) && defined(PLF_VARIADICS_SUPPORT)
+				if PLF_CONSTEXPR (!is_input_only_iterator<iterator_type>)
+				{
+					return range_insert(position, static_cast<size_type>(std::distance(first.base(),last.base())), first);
+				}
+				else
+			#endif
+			{
+				return range_insert_slow(position, first, last);
+			}
 		}
 	#endif
 
@@ -1791,7 +1905,14 @@ public:
 		template<plf::compatible_range<element_type> range_type>
 		iterator insert_range(const const_iterator it, range_type &&the_range)
 		{
-			return range_insert(it, static_cast<size_type>(std::ranges::distance(the_range)), std::ranges::begin(the_range));
+			if constexpr (!is_single_pass_range<range_type>)
+			{
+				return range_insert(it, static_cast<size_type>(std::ranges::distance(the_range)), std::ranges::begin(the_range));
+			}
+			else
+			{
+				return range_insert_slow(it, std::ranges::begin(the_range), std::ranges::end(the_range));
+			}
 		}
 	#endif
 
@@ -2869,29 +2990,17 @@ private:
 
 
 
-public:
-
-
- 	template <class iterator_type>
-	#ifdef PLF_TYPE_TRAITS_SUPPORT
-	 	void assign(typename plf::enable_if<!std::numeric_limits<typename std::decay<iterator_type>::type>::is_integer, iterator_type>::type first, const iterator_type last)
-	#else
-	 	void assign(typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
-	#endif
+  	template <class iterator_type>
+	void range_assign_slow (iterator_type first, const iterator_type last) // for input-only ranges
 	{
-		range_assign(first, std::distance(first, last));
+		clear();
+		for (; first != last; ++first) push_back(*first);
 	}
 
 
 
-	#ifdef PLF_MOVE_SEMANTICS_SUPPORT
-		template <class iterator_type>
-		void assign (const std::move_iterator<iterator_type> first, const std::move_iterator<iterator_type> last)
-		{
-			range_assign(first, static_cast<size_type>(std::distance(first.base(),last.base())));
-		}
-	#endif
 
+public:
 
 
 	// Fill assign:
@@ -2945,6 +3054,46 @@ public:
 
 
 
+ 	template <class iterator_type>
+	#ifdef PLF_TYPE_TRAITS_SUPPORT
+	 	void assign(typename plf::enable_if<!std::numeric_limits<typename std::decay<iterator_type>::type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#else
+	 	void assign(typename plf::enable_if<!std::numeric_limits<iterator_type>::is_integer, iterator_type>::type first, const iterator_type last)
+	#endif
+	{
+		#if defined(PLF_TYPE_TRAITS_SUPPORT) && defined(PLF_VARIADICS_SUPPORT)
+			if PLF_CONSTEXPR (!is_input_only_iterator<iterator_type>)
+			{
+				range_assign(first, std::distance(first, last));
+			}
+			else
+		#endif
+		{
+			range_assign_slow(first, last);
+		}
+	}
+
+
+
+	#ifdef PLF_MOVE_SEMANTICS_SUPPORT
+		template <class iterator_type>
+		void assign (const std::move_iterator<iterator_type> first, const std::move_iterator<iterator_type> last)
+		{
+			#if defined(PLF_TYPE_TRAITS_SUPPORT) && defined(PLF_VARIADICS_SUPPORT)
+				if PLF_CONSTEXPR (!is_input_only_iterator<iterator_type>)
+				{
+					range_assign(first, static_cast<size_type>(std::distance(first.base(),last.base())));
+				}
+				else
+			#endif
+			{
+				range_assign_slow(first, last);
+			}
+		}
+	#endif
+
+
+
 	#ifdef PLF_INITIALIZER_LIST_SUPPORT
 		// Initializer-list assign:
 
@@ -2960,7 +3109,14 @@ public:
 		template<compatible_range<element_type> range_type>
 		void assign_range(range_type &&the_range)
 		{
-			range_assign(std::ranges::begin(the_range), static_cast<size_type>(std::ranges::distance(the_range)));
+			if constexpr (!is_single_pass_range<range_type>)
+			{
+				range_assign(std::ranges::begin(the_range), static_cast<size_type>(std::ranges::distance(the_range)));
+			}
+			else
+			{
+				range_assign_slow(std::ranges::begin(the_range), std::ranges::end(the_range));
+			}
 		}
 	#endif
 
