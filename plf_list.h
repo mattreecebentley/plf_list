@@ -3380,8 +3380,6 @@ public:
 	{
 	private:
 		typedef typename list::node_pointer_type node_pointer_type;
-		struct disabled_conversion_type { node_pointer_type node_pointer; };
-		typedef typename plf::conditional<is_const, list_iterator<false>, disabled_conversion_type>::type const_conversion_type;
 
 		#ifdef PLF_DEFAULT_SUPPORT
 			node_pointer_type node_pointer {NULL};
@@ -3506,7 +3504,7 @@ public:
 			template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 			list_iterator(const list_iterator<false> &source) PLF_NOEXCEPT: node_pointer(source.node_pointer) {}
 		#else
-			list_iterator(const const_conversion_type &source) PLF_NOEXCEPT: node_pointer(source.node_pointer) {}
+			list_iterator(const list_iterator<!is_const> &source) PLF_NOEXCEPT: node_pointer(source.node_pointer) {}
 		#endif
 
 
@@ -3527,7 +3525,7 @@ public:
 			template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 			list_iterator & operator = (const list_iterator<false> &rh) PLF_NOEXCEPT
 		#else
-			list_iterator & operator = (const const_conversion_type &rh) PLF_NOEXCEPT
+			list_iterator & operator = (const list_iterator<!is_const> &rh) PLF_NOEXCEPT
 		#endif
 		{
 			node_pointer = rh.node_pointer;
@@ -3550,7 +3548,7 @@ public:
 				template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 				list_iterator(list_iterator<false> &&source) PLF_NOEXCEPT: node_pointer(std::move(source.node_pointer)) {}
 			#else
-				list_iterator(const_conversion_type &&source) PLF_NOEXCEPT: node_pointer(std::move(source.node_pointer)) {}
+				list_iterator(list_iterator<!is_const> &&source) PLF_NOEXCEPT: node_pointer(std::move(source.node_pointer)) {}
 			#endif
 
 
@@ -3571,7 +3569,7 @@ public:
 				template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 				list_iterator & operator = (list_iterator<false> &&rh) PLF_NOEXCEPT
 			#else
-				list_iterator & operator = (const_conversion_type &&rh) PLF_NOEXCEPT
+				list_iterator & operator = (list_iterator<!is_const> &&rh) PLF_NOEXCEPT
 			#endif
 			{
 				node_pointer = std::move(rh.node_pointer);
