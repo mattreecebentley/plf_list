@@ -31,9 +31,9 @@
 
 
 #ifdef PLF_VARIADICS_SUPPORT
-	#define PLF_CONSTRUCT_NODE(location, next, prev, element)	PLF_CONSTRUCT(node_allocator_type, node_allocator_pair, location, next, prev, element)
+	#define PLF_CONSTRUCT_NODE(location, next, prev, element)	PLF_CONSTRUCT(node_allocator_type, groups.node_allocator_pair, location, next, prev, element)
 #else
-	#define PLF_CONSTRUCT_NODE(location, next, prev, element)	PLF_CONSTRUCT(node_allocator_type, node_allocator_pair, location, node(next, prev, element))
+	#define PLF_CONSTRUCT_NODE(location, next, prev, element)	PLF_CONSTRUCT(node_allocator_type, groups.node_allocator_pair, location, node(next, prev, element))
 #endif
 
 
@@ -128,12 +128,14 @@ private:
 		typedef typename std::allocator_traits<group_allocator_type>::pointer 									group_pointer_type;
 		typedef typename std::allocator_traits<node_allocator_type>::pointer										node_pointer_type;
 		typedef typename std::allocator_traits<allocator_type>::template rebind_alloc<node_pointer_type>	node_pointer_allocator_type;
+		typedef typename std::allocator_traits<node_pointer_allocator_type>::pointer							node_pointer_pointer_type;
 	#else
 		typedef typename allocator_type::template rebind<group>::other			group_allocator_type;
 		typedef typename allocator_type::template rebind<node>::other			node_allocator_type;
 		typedef typename group_allocator_type::pointer 								group_pointer_type;
 		typedef typename node_allocator_type::pointer								node_pointer_type;
 		typedef typename allocator_type::template rebind<node_pointer_type>::other	node_pointer_allocator_type;
+		typedef typename node_pointer_allocator_type::pointer						node_pointer_pointer_type;
 	#endif
 
 
@@ -190,7 +192,7 @@ private:
 
 
 
-	struct group : public node_allocator_type // Node memory block + metadata
+	struct group  // Node memory block + metadata
 	{
 		node_pointer_type nodes;
 		node_pointer_type free_list_head;
@@ -206,31 +208,27 @@ private:
 		{}
 
 
-		#if defined(PLF_VARIADICS_SUPPORT) || defined(PLF_MOVE_SEMANTICS_SUPPORT)
-			group(const group_size_type group_size, const node_pointer_type previous = NULL):
-				nodes(PLF_ALLOCATE(node_allocator_type, *this, group_size, previous)),
-				free_list_head(NULL),
-				beyond_end(nodes + group_size),
-				number_of_elements(0)
-			{}
-		#else
-			// This is a hack around the fact that allocator_type::construct only supports copy construction in C++03 and copy elision does not occur on the vast majority of compilers in this circumstance. And to avoid running out of memory (and performance loss) from allocating the same block twice, we're allocating in this constructor and moving data in the copy constructor.
-			group(const group_size_type group_size, const node_pointer_type previous = NULL) PLF_NOEXCEPT:
-				nodes(NULL),
-				free_list_head(previous),
-				beyond_end(NULL),
-				number_of_elements(group_size)
-			{}
 
-			// Not a real copy constructor ie. actually a move constructor. Only used for allocator.construct in C++03 for reasons stated above:
+		group(const group_size_type group_size, node_allocator_type &alloc, const node_pointer_type previous = NULL):
+			nodes(PLF_ALLOCATE(node_allocator_type, alloc, group_size, previous)),
+			free_list_head(NULL),
+			beyond_end(nodes + group_size),
+			number_of_elements(0)
+		{}
+
+
+
+		#if !(defined(PLF_VARIADICS_SUPPORT) || defined(PLF_MOVE_SEMANTICS_SUPPORT))
+			// This is a hack around the fact that allocator_type::construct only supports copy construction in C++03 and copy elision does not occur on the vast majority of compilers in this circumstance.
+			// Not a real copy constructor ie. actually a move constructor. Since the destructor of group doesn't trigger deallocation (that is handled at the group_vector level), leaving the source intact doesn't have any effect on the allocated block:
 			group(const group &source):
-				node_allocator_type(source),
-				nodes(PLF_ALLOCATE(node_allocator_type, *this, source.number_of_elements, source.free_list_head)),
+				nodes(source.nodes),
 				free_list_head(NULL),
-				beyond_end(nodes + source.number_of_elements),
-				number_of_elements(0)
+				beyond_end(source.beyond_end),
+				number_of_elements(source.number_of_elements)
 			{}
 		#endif
+
 
 
 		group & operator = (const group &source) PLF_NOEXCEPT // Actually a move operator, used by c++03 in group_vector's remove, expand_capacity and append functions
@@ -243,16 +241,25 @@ private:
 		}
 
 
+
+		void blank() PLF_NOEXCEPT
+		{
+			nodes = NULL;
+			free_list_head = NULL;
+			beyond_end = NULL;
+			number_of_elements = 0;
+		}
+
+
+
 		#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 			group(group &&source) PLF_NOEXCEPT:
-				node_allocator_type(source),
 				nodes(std::move(source.nodes)),
 				free_list_head(std::move(source.free_list_head)),
 				beyond_end(std::move(source.beyond_end)),
 				number_of_elements(source.number_of_elements)
 			{
-				source.nodes = NULL;
-				source.beyond_end = NULL;
+				source.blank();
 			}
 
 
@@ -262,17 +269,10 @@ private:
 				free_list_head = std::move(source.free_list_head);
 				beyond_end = std::move(source.beyond_end);
 				number_of_elements = std::move(source.number_of_elements);
-				source.nodes = NULL;
-				source.beyond_end = NULL;
+				source.blank();
 				return *this;
 			}
 		#endif
-
-
-		~group() PLF_NOEXCEPT
-		{
-			PLF_DEALLOCATE(node_allocator_type, *this, nodes, static_cast<size_type>(beyond_end - nodes));
-		}
 	};
 
 
@@ -282,7 +282,15 @@ private:
 	{
 	public:
 		group_pointer_type last_endpoint_group, block_pointer, last_searched_group; // last_endpoint_group is the last -active- group in the block. Other -inactive- (previously used, now empty of elements) groups may be stored after this group for future usage (to reduce deallocation/reallocation of nodes). block_pointer + size - 1 == the last group in the block, regardless of whether or not the group is active.
-		size_type size;
+
+		struct ebco_pair3 : node_allocator_type // empty-base-class optimisation
+		{
+			size_type size;
+			ebco_pair3(const size_type number_of_elements, const allocator_type &alloc) PLF_NOEXCEPT:
+				node_allocator_type(alloc),
+				size(number_of_elements)
+			{};
+		} node_allocator_pair;
 
 		struct ebco_pair2 : node_pointer_allocator_type // empty-base-class optimisation
 		{
@@ -309,7 +317,7 @@ private:
 			last_endpoint_group(NULL),
 			block_pointer(NULL),
 			last_searched_group(NULL),
-			size(0),
+			node_allocator_pair(0, alloc),
 			node_pointer_allocator_pair(0, alloc),
 			group_allocator_pair(0, alloc)
 		{}
@@ -319,7 +327,7 @@ private:
 		void blank() PLF_NOEXCEPT
 		{
 			#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT // allocator_traits and type_traits always available when is_always_equal is available
-				if PLF_CONSTEXPR(std::is_standard_layout<group_vector>::value && std::allocator_traits<allocator_type>::is_always_equal::value && std::is_trivially_destructible<group_pointer_type>::value)
+				if PLF_CONSTEXPR(std::is_standard_layout<group_vector>::value && std::allocator_traits<allocator_type>::is_always_equal::value && std::is_trivially_copyable<group_pointer_type>::value)
 				{
 					std::memset(static_cast<void *>(this), 0, sizeof(group_vector));
 				}
@@ -329,7 +337,7 @@ private:
 				last_endpoint_group = NULL;
 				block_pointer = NULL;
 				last_searched_group = NULL;
-				size = 0;
+				node_allocator_pair.size = 0;
 				node_pointer_allocator_pair.capacity = 0;
 				group_allocator_pair.capacity = 0;
 			}
@@ -339,23 +347,33 @@ private:
 
 		#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 			group_vector(group_vector &&source) PLF_NOEXCEPT:
-				allocator_type(source),
+				allocator_type(static_cast<allocator_type &>(source)),
 				last_endpoint_group(std::move(source.last_endpoint_group)),
 				block_pointer(std::move(source.block_pointer)),
 				last_searched_group(std::move(source.last_searched_group)),
-				size(source.size),
+				node_allocator_pair(source.node_allocator_pair.size, source),
 				node_pointer_allocator_pair(source.node_pointer_allocator_pair.capacity, source),
 				group_allocator_pair(source.group_allocator_pair.capacity, source)
-			{
-				source.blank();
-			}
+			{} // source blanking will happen at the list level, since the move constructor requires us not to blank this when the allocators are unequal
+
+
+
+			group_vector(group_vector &&source, const allocator_type &alloc) PLF_NOEXCEPT:
+				allocator_type(alloc),
+				last_endpoint_group(std::move(source.last_endpoint_group)),
+				block_pointer(std::move(source.block_pointer)),
+				last_searched_group(std::move(source.last_searched_group)),
+				node_allocator_pair(source.node_allocator_pair.size, alloc),
+				node_pointer_allocator_pair(source.node_pointer_allocator_pair.capacity, alloc),
+				group_allocator_pair(source.group_allocator_pair.capacity, alloc)
+			{}
 
 
 
 			group_vector & operator = (group_vector &&source) PLF_NOEXCEPT
 			{
 				#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT
-					if PLF_CONSTEXPR((std::is_trivially_copyable<allocator_type>::value || std::allocator_traits<allocator_type>::is_always_equal::value) && std::is_trivially_copyable<group_pointer_type>::value)
+					if PLF_CONSTEXPR((std::is_standard_layout<group_vector>::value && std::allocator_traits<allocator_type>::is_always_equal::value) && std::is_trivially_copyable<group_pointer_type>::value)
 					{
 						std::memcpy(static_cast<void *>(this), static_cast<void *>(&source), sizeof(group_vector));
 					}
@@ -365,7 +383,7 @@ private:
 					last_endpoint_group = std::move(source.last_endpoint_group);
 					block_pointer = std::move(source.block_pointer);
 					last_searched_group = std::move(source.last_searched_group);
-					size = source.size;
+					node_allocator_pair.size = source.node_allocator_pair.size;
 					node_pointer_allocator_pair.capacity = source.node_pointer_allocator_pair.capacity;
 					group_allocator_pair.capacity = source.group_allocator_pair.capacity;
 
@@ -375,15 +393,23 @@ private:
 					{
 						static_cast<allocator_type &>(*this) = static_cast<allocator_type &>(source);
 						// Reconstruct rebinds:
-		  				static_cast<node_pointer_allocator_type &>(node_pointer_allocator_pair) = node_allocator_type(*this);
+		  				static_cast<node_allocator_type &>(node_allocator_pair) = node_allocator_type(*this);
+		  				static_cast<node_pointer_allocator_type &>(node_pointer_allocator_pair) = node_pointer_allocator_type(*this);
 						static_cast<group_allocator_type &>(group_allocator_pair) = group_allocator_type(*this);
 					}
 				}
 
-				source.blank();
 				return *this;
 			}
 		#endif
+
+
+
+		void deallocate_group(const group_pointer_type current_group) PLF_NOEXCEPT
+		{
+			const node_pointer_type nodes = current_group->nodes;
+			PLF_DEALLOCATE(node_allocator_type, node_allocator_pair, nodes, static_cast<size_type>(current_group->beyond_end - nodes));
+		}
 
 
 
@@ -398,14 +424,13 @@ private:
 				if (last_endpoint_node != NULL) clear(last_endpoint_node);
 			}
 
-			const group_pointer_type end = block_pointer + size;
+			const group_pointer_type end = block_pointer + node_allocator_pair.size;
 			for (group_pointer_type current_group = block_pointer; current_group != end; ++current_group)
 			{
-				PLF_DESTROY(group_allocator_type, group_allocator_pair, current_group);
+				deallocate_group(current_group);
 			}
 
 			PLF_DEALLOCATE(group_allocator_type, group_allocator_pair, block_pointer, group_allocator_pair.capacity);
-			blank();
 		}
 
 
@@ -488,19 +513,19 @@ private:
 			#ifdef PLF_TYPE_TRAITS_SUPPORT
 				if PLF_CONSTEXPR(std::is_trivially_copy_constructible<node_pointer_type>::value && std::is_trivially_destructible<node_pointer_type>::value)
 				{
-					std::memcpy(plf::void_cast(block_pointer), plf::void_cast(old_block), sizeof(group) * size);
+					std::memcpy(plf::void_cast(block_pointer), plf::void_cast(old_block), sizeof(group) * node_allocator_pair.size);
 				}
 				#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 					else if PLF_CONSTEXPR (std::is_move_constructible<node_pointer_type>::value)
 					{
-						plf::uninitialized_move(old_block, old_block + size, block_pointer, static_cast<allocator_type &>(*this));
+						plf::uninitialized_move(old_block, old_block + node_allocator_pair.size, block_pointer, static_cast<allocator_type &>(*this));
 					}
 				#endif
 				else
 			#endif
 			{
 				// If allocator supplies non-trivial pointers it becomes necessary to destroy the group. uninitialized_copy will not work in this context as the copy constructor for "group" is overriden in C++03/98. The = operator for "group" has been overriden to make the following work:
-				const group_pointer_type end = old_block + size;
+				const group_pointer_type end = old_block + node_allocator_pair.size;
 
 				for (group_pointer_type current_group = old_block, current_new_group = block_pointer; current_group != end; ++current_group)
 				{
@@ -508,7 +533,7 @@ private:
 
 					current_group->nodes = NULL;
 					current_group->beyond_end = NULL;
-					PLF_DESTROY(group_allocator_type, group_allocator_pair, current_group);
+					deallocate_group(current_group);
 				}
 			}
 
@@ -521,19 +546,19 @@ private:
 
 		void add_new(const group_size_type group_size)
 		{
-			if (group_allocator_pair.capacity == size) expand_capacity(group_allocator_pair.capacity * 2);
+			if (group_allocator_pair.capacity == node_allocator_pair.size) expand_capacity(group_allocator_pair.capacity * 2);
 
-			last_endpoint_group = block_pointer + size - 1;
+			last_endpoint_group = block_pointer + node_allocator_pair.size - 1;
 
 			#ifdef PLF_VARIADICS_SUPPORT
-				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group + 1, group_size, last_endpoint_group->nodes);
+				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group + 1, group_size, node_allocator_pair, last_endpoint_group->nodes);
 			#else
-				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group + 1, group(group_size, last_endpoint_group->nodes));
+				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group + 1, group(group_size, node_allocator_pair, last_endpoint_group->nodes));
 			#endif
 
 			++last_endpoint_group; // Doing this here instead of pre-construct to avoid need for a try-catch block
 			node_pointer_allocator_pair.capacity += group_size;
-			++size;
+			++node_allocator_pair.size;
 		}
 
 
@@ -544,12 +569,12 @@ private:
 			group_allocator_pair.capacity = 1;
 
 			#ifdef PLF_VARIADICS_SUPPORT
-				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group, first_group_capacity);
+				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group, first_group_capacity, node_allocator_pair);
 			#else
-				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group, group(first_group_capacity));
+				PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, last_endpoint_group, group(first_group_capacity, node_allocator_pair));
 			#endif
 
-			size = 1; // Doing these here instead of pre-construct to avoid need for a try-catch block
+			node_allocator_pair.size = 1; // Doing these here instead of pre-construct to avoid need for a try-catch block
 			node_pointer_allocator_pair.capacity = first_group_capacity;
 		}
 
@@ -561,28 +586,28 @@ private:
 
 			node_pointer_allocator_pair.capacity -= static_cast<size_type>(group_to_erase->beyond_end - group_to_erase->nodes);
 
-			PLF_DESTROY(group_allocator_type, group_allocator_pair, group_to_erase);
+			deallocate_group(group_to_erase);
 
 			#ifdef PLF_TYPE_TRAITS_SUPPORT
 				if PLF_CONSTEXPR (std::is_trivially_copyable<node_pointer_type>::value && std::is_trivially_destructible<node_pointer_type>::value)
 				{
-					std::memmove(plf::void_cast(group_to_erase), plf::void_cast(group_to_erase + 1), sizeof(group) * (--size - static_cast<size_type>(PLF_TO_ADDRESS(group_to_erase) - PLF_TO_ADDRESS(block_pointer))));
+					std::memmove(plf::void_cast(group_to_erase), plf::void_cast(group_to_erase + 1), sizeof(group) * (--node_allocator_pair.size - static_cast<size_type>(PLF_TO_ADDRESS(group_to_erase) - PLF_TO_ADDRESS(block_pointer))));
 				}
 				#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 					else if PLF_CONSTEXPR (std::is_move_constructible<node_pointer_type>::value)
 					{
-						std::move(group_to_erase + 1, block_pointer + size--, group_to_erase);
+						std::move(group_to_erase + 1, block_pointer + node_allocator_pair.size--, group_to_erase);
 					}
 				#endif
 				else
 			#endif
 			{
-				group_pointer_type back = block_pointer + size--;
+				group_pointer_type back = block_pointer + node_allocator_pair.size--;
 				std::copy(group_to_erase + 1, back--, group_to_erase);
 
 				back->nodes = NULL;
 				back->beyond_end = NULL;
-				PLF_DESTROY(group_allocator_type, group_allocator_pair, back);
+				PLF_DESTROY(group_allocator_type, group_allocator_pair, back);  // Just in case node_pointer_type supplied by allocator is not trivially-destructible
 			}
 		}
 
@@ -592,21 +617,21 @@ private:
 		{
 			if (last_searched_group >= group_to_erase && last_searched_group != block_pointer) --last_searched_group;
 
-			group *temp_group = PLF_ALLOCATE(group_allocator_type, group_allocator_pair, 1, NULL);
+			group_pointer_type temp_group = PLF_ALLOCATE(group_allocator_type, group_allocator_pair, 1, NULL);
 
 			#ifdef PLF_TYPE_TRAITS_SUPPORT
 				if PLF_CONSTEXPR(std::is_trivially_copyable<node_pointer_type>::value && std::is_trivially_destructible<node_pointer_type>::value)
 				{
 					std::memcpy(plf::void_cast(temp_group), plf::void_cast(group_to_erase), sizeof(group));
-					std::memmove(plf::void_cast(group_to_erase), plf::void_cast(group_to_erase + 1), sizeof(group) * ((size - 1) - static_cast<size_type>(PLF_TO_ADDRESS(group_to_erase) - PLF_TO_ADDRESS(block_pointer))));
-					std::memcpy(plf::void_cast(block_pointer + size - 1), plf::void_cast(temp_group), sizeof(group));
+					std::memmove(plf::void_cast(group_to_erase), plf::void_cast(group_to_erase + 1), sizeof(group) * ((node_allocator_pair.size - 1) - static_cast<size_type>(PLF_TO_ADDRESS(group_to_erase) - PLF_TO_ADDRESS(block_pointer))));
+					std::memcpy(plf::void_cast(block_pointer + node_allocator_pair.size - 1), plf::void_cast(temp_group), sizeof(group));
 				}
 				#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 					else if PLF_CONSTEXPR (std::is_move_constructible<node_pointer_type>::value)
 					{
 						PLF_CONSTRUCT(group_allocator_type, group_allocator_pair, temp_group, std::move(*group_to_erase));
-						std::move(group_to_erase + 1, block_pointer + size, group_to_erase);
-						*(block_pointer + size - 1) = std::move(*temp_group);
+						std::move(group_to_erase + 1, block_pointer + node_allocator_pair.size, group_to_erase);
+						*(block_pointer + node_allocator_pair.size - 1) = std::move(*temp_group);
 
 						if PLF_CONSTEXPR (!std::is_trivially_destructible<node_pointer_type>::value)
 						{
@@ -618,8 +643,8 @@ private:
 			#endif
 			{
 				*temp_group = *group_to_erase;
-				std::copy(group_to_erase + 1, block_pointer + size, group_to_erase);
-				*(block_pointer + size - 1) = *temp_group;
+				std::copy(group_to_erase + 1, block_pointer + node_allocator_pair.size, group_to_erase);
+				*(block_pointer + node_allocator_pair.size - 1) = *temp_group;
 				temp_group->nodes = NULL;
 				temp_group->beyond_end = NULL;
 				PLF_DESTROY(group_allocator_type, group_allocator_pair, temp_group); // Just in case node_pointer_type supplied by allocator is not trivially-destructible
@@ -633,7 +658,7 @@ private:
 		group_pointer_type get_nearest_freelist_group(const node_pointer_type location_node) PLF_NOEXCEPT // In working implementation this cannot throw
 		{
 			const group_pointer_type beyond_end_group = last_endpoint_group + 1;
-			group_pointer_type left = last_searched_group - 1, right = last_searched_group + 1, freelist_group = NULL;
+			group_pointer_type left = last_searched_group - (last_searched_group != block_pointer), right = last_searched_group + 1, freelist_group = NULL;
 			bool right_not_beyond_back = right < beyond_end_group;
 			bool left_not_beyond_front = left >= block_pointer;
 
@@ -761,10 +786,25 @@ private:
 
 
 
+		void replace_allocator(const allocator_type &alloc) PLF_NOEXCEPT
+		{
+			#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT
+				if PLF_CONSTEXPR (!std::allocator_traits<allocator_type>::is_always_equal::value)
+			#endif
+			{
+				static_cast<allocator_type &>(*this) = alloc;
+				static_cast<node_allocator_type &>(node_allocator_pair) = node_allocator_type(alloc);
+				static_cast<node_pointer_allocator_type &>(node_pointer_allocator_pair) = node_pointer_allocator_type(alloc);
+				static_cast<group_allocator_type &>(group_allocator_pair) = group_allocator_type(alloc);
+			}
+		}
+
+
+
 		void swap(group_vector &source) PLF_NOEXCEPT_SWAP(group_allocator_type)
 		{
 			#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT
-				if PLF_CONSTEXPR(std::allocator_traits<allocator_type>::is_always_equal::value && std::is_trivially_copyable<group_pointer_type>::value) // if all pointer types are trivial we can just copy using memcpy - avoids constructors/destructors etc and is faster
+				if PLF_CONSTEXPR((std::is_trivially_copyable<allocator_type>::value || std::allocator_traits<allocator_type>::is_always_equal::value) && std::is_trivially_copyable<group_pointer_type>::value) // if all pointer types are trivial we can just copy using memcpy - avoids constructors/destructors etc and is faster
 				{
 					char temp[sizeof(group_vector)];
 					std::memcpy(static_cast<void *>(&temp), static_cast<void *>(this), sizeof(group_vector));
@@ -776,19 +816,19 @@ private:
 			{
 				// Otherwise, make the reads/writes as contiguous in memory as-possible (yes, it is faster than using std::swap with the individual variables):
 				const group_pointer_type swap_last_endpoint_group = last_endpoint_group, swap_block_pointer = block_pointer, swap_last_searched_group = last_searched_group;
-				const size_type swap_size = size, swap_element_capacity = node_pointer_allocator_pair.capacity, swap_capacity = group_allocator_pair.capacity;
+				const size_type swap_size = node_allocator_pair.size, swap_element_capacity = node_pointer_allocator_pair.capacity, swap_capacity = group_allocator_pair.capacity;
 
 				last_endpoint_group = source.last_endpoint_group;
 				block_pointer = source.block_pointer;
 				last_searched_group = source.last_searched_group;
-				size = source.size;
+				node_allocator_pair.size = source.node_allocator_pair.size;
 				node_pointer_allocator_pair.capacity = source.node_pointer_allocator_pair.capacity;
 				group_allocator_pair.capacity = source.group_allocator_pair.capacity;
 
 				source.last_endpoint_group = swap_last_endpoint_group;
 				source.block_pointer = swap_block_pointer;
 				source.last_searched_group = swap_last_searched_group;
-				source.size = swap_size;
+				source.node_allocator_pair.size = swap_size;
 				source.node_pointer_allocator_pair.capacity = swap_element_capacity;
 				source.group_allocator_pair.capacity = swap_capacity;
 
@@ -796,13 +836,9 @@ private:
 					if PLF_CONSTEXPR (std::allocator_traits<allocator_type>::propagate_on_container_swap::value && !std::allocator_traits<allocator_type>::is_always_equal::value)
 				#endif
 				{
-					std::swap(static_cast<allocator_type &>(source), static_cast<allocator_type &>(*this));
-
-					// Reconstruct rebinds for swapped allocators:
-					static_cast<node_pointer_allocator_type &>(node_pointer_allocator_pair) = node_pointer_allocator_type(*this);
-					static_cast<group_allocator_type &>(group_allocator_pair) = group_allocator_type(*this);
-					static_cast<node_pointer_allocator_type &>(source.node_pointer_allocator_pair) = node_pointer_allocator_type(source);
-					static_cast<group_allocator_type &>(source.group_allocator_pair) = group_allocator_type(source);
+					allocator_type alloc = static_cast<allocator_type &>(*this);
+					replace_allocator(static_cast<allocator_type &>(source));
+					source.replace_allocator(alloc);
 				} // else: undefined behaviour, as per standard
 			}
 		}
@@ -813,15 +849,15 @@ private:
 		{
 			if (block_pointer == NULL) return; // No groups yet, or after reset()
 
-			const group_pointer_type end = block_pointer + size;
+			const group_pointer_type end = block_pointer + node_allocator_pair.size;
 
 			for (group_pointer_type current_group = last_endpoint_group + 1; current_group != end; ++current_group)
 			{
 				node_pointer_allocator_pair.capacity -= static_cast<size_type>(current_group->beyond_end - current_group->nodes);
-				PLF_DESTROY(group_allocator_type, group_allocator_pair, current_group);
+				deallocate_group(current_group);
 			}
 
-			size -= static_cast<size_type>(end - (last_endpoint_group + 1));
+			node_allocator_pair.size -= static_cast<size_type>(end - (last_endpoint_group + 1));
 		}
 
 
@@ -831,37 +867,37 @@ private:
 			source.trim_unused_groups();
 			trim_unused_groups();
 
-			if (size + source.size > group_allocator_pair.capacity) expand_capacity(size + source.size);
+			if (node_allocator_pair.size + source.node_allocator_pair.size > group_allocator_pair.capacity) expand_capacity(node_allocator_pair.size + source.node_allocator_pair.size);
 
 			#ifdef PLF_TYPE_TRAITS_SUPPORT
 				if PLF_CONSTEXPR(std::is_trivially_copy_constructible<node_pointer_type>::value && std::is_trivially_destructible<node_pointer_type>::value)
 				{
-					std::memcpy(plf::void_cast(block_pointer + size), plf::void_cast(source.block_pointer), sizeof(group) * source.size);
+					std::memcpy(plf::void_cast(block_pointer + node_allocator_pair.size), plf::void_cast(source.block_pointer), sizeof(group) * source.node_allocator_pair.size);
 				}
 				#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 					else if PLF_CONSTEXPR (std::is_move_constructible<node_pointer_type>::value)
 					{
-						plf::uninitialized_move(source.block_pointer, source.block_pointer + source.size, block_pointer + size, static_cast<allocator_type &>(*this));
+						plf::uninitialized_move(source.block_pointer, source.block_pointer + source.node_allocator_pair.size, block_pointer + node_allocator_pair.size, static_cast<allocator_type &>(*this));
 					}
 				#endif
 				else
 			#endif
 			{
-				const group_pointer_type end = source.block_pointer + source.size;
+				const group_pointer_type end = source.block_pointer + source.node_allocator_pair.size;
 
-				for (group_pointer_type current_group = source.block_pointer, current_new_group = block_pointer + size; current_group != end; ++current_group)
+				for (group_pointer_type current_group = source.block_pointer, current_new_group = block_pointer + node_allocator_pair.size; current_group != end; ++current_group)
 				{
 					*current_new_group++ = *current_group;
 
 					current_group->nodes = NULL;
 					current_group->beyond_end = NULL;
-					PLF_DESTROY(group_allocator_type, source.group_allocator_pair, current_group);
+					PLF_DESTROY(group_allocator_type, source.group_allocator_pair, current_group); // just in case node_pointer_type is non-trivially-destructible
 				}
 			}
 
 			PLF_DEALLOCATE(group_allocator_type, source.group_allocator_pair, source.block_pointer, source.group_allocator_pair.capacity);
-			size += source.size;
-			last_endpoint_group = block_pointer + size - 1;
+			node_allocator_pair.size += source.node_allocator_pair.size;
+			last_endpoint_group = block_pointer + node_allocator_pair.size - 1;
 			node_pointer_allocator_pair.capacity += source.node_pointer_allocator_pair.capacity;
 			source.blank();
 		}
@@ -881,16 +917,7 @@ private:
 	iterator end_iterator, begin_iterator; // Returned by begin() and end().
 	// end_iterator always points to end_node. It is a convenience/optimization variable to save generating many temporary iterators from end_node during functions and during end().
 	// When the list is empty of elements, begin_iterator == end_iterator so that program loops iterating from begin() to end() will function as expected.
-	size_type total_size;
-
-	struct ebco_pair3 : node_allocator_type
-	{
-		size_type number_of_erased_nodes;
-		ebco_pair3(const size_type num_nodes, const allocator_type &alloc) PLF_NOEXCEPT:
-			node_allocator_type(alloc),
-			number_of_erased_nodes(num_nodes)
-		{};
-	}		node_allocator_pair;
+	size_type total_size, number_of_erased_nodes;
 
 
 
@@ -905,7 +932,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, *this)
+		number_of_erased_nodes(0)
 	{}
 
 
@@ -920,7 +947,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, alloc)
+		number_of_erased_nodes(0)
 	{}
 
 
@@ -939,7 +966,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, *this)
+		number_of_erased_nodes(0)
 	{
 		#ifdef PLF_EXCEPTIONS_SUPPORT
 			try
@@ -972,7 +999,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, alloc)
+		number_of_erased_nodes(0)
 	{
 		#ifdef PLF_EXCEPTIONS_SUPPORT
 			try
@@ -1000,7 +1027,7 @@ private:
 		last_endpoint = NULL;
 		begin_iterator.node_pointer = end_iterator.node_pointer;
 		total_size = 0;
-		node_allocator_pair.number_of_erased_nodes = 0;
+		number_of_erased_nodes = 0;
 	}
 
 
@@ -1008,8 +1035,40 @@ private:
 	void reset() PLF_NOEXCEPT
 	{
 		groups.destroy_all_data(last_endpoint);
+		groups.blank();
 		blank();
 	}
+
+
+
+	#ifdef PLF_MOVE_SEMANTICS_SUPPORT
+		#ifdef PLF_TYPE_TRAITS_SUPPORT
+			template <class copy_constructible_type>
+			void move_elements_from(list &source, std::true_type, copy_constructible_type)
+			{
+				range_insert(end_iterator, source.total_size, plf::make_move_iterator(source.begin_iterator));
+			}
+
+			void move_elements_from(list &source, std::false_type, std::true_type)
+			{
+				range_insert(end_iterator, source.total_size, source.begin_iterator);
+			}
+
+			void move_elements_from(list &, std::false_type, std::false_type)
+			{
+				#ifdef PLF_EXCEPTIONS_SUPPORT
+					throw std::domain_error("Cannot move container when allocators aren't equal, can't move elements when value_type is neither move-nor-copy-constructible.");
+				#else
+					std::terminate();
+				#endif
+			}
+		#else
+			void move_elements_from(list &source)
+			{
+				range_insert(end_iterator, source.total_size, plf::make_move_iterator(source.begin_iterator));
+			}
+		#endif
+	#endif
 
 
 
@@ -1026,7 +1085,7 @@ public:
 			end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			begin_iterator((source.begin_iterator.node_pointer == source.end_iterator.node_pointer) ? node_pointer_type(reinterpret_cast<node *>(&end_node)) : std::move(source.begin_iterator)),
 			total_size(source.total_size),
-			node_allocator_pair(source.node_allocator_pair.number_of_erased_nodes, source)
+			number_of_erased_nodes(source.number_of_erased_nodes)
 		{
 			end_node.previous->next = begin_iterator.node_pointer->previous = end_iterator.node_pointer;
 			source.groups.blank();
@@ -1043,13 +1102,13 @@ public:
 			list(list &&source, const allocator_type &alloc):
 		#endif
 			allocator_type(alloc),
-			groups(std::move(source.groups)),
+			groups(std::move(source.groups), alloc),
 			end_node(std::move(source.end_node)),
 			last_endpoint(std::move(source.last_endpoint)),
 			end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			begin_iterator((source.begin_iterator.node_pointer == source.end_iterator.node_pointer) ? node_pointer_type(reinterpret_cast<node *>(&end_node)) : std::move(source.begin_iterator)),
 			total_size(source.total_size),
-			node_allocator_pair(source.node_allocator_pair.number_of_erased_nodes, alloc)
+			number_of_erased_nodes(source.number_of_erased_nodes)
 		{
 			#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT
 				if PLF_CONSTEXPR (!std::allocator_traits<allocator_type>::is_always_equal::value)
@@ -1057,9 +1116,36 @@ public:
 			{
 				if (alloc != static_cast<allocator_type &>(source))
 				{
+					// Move the pointers back just in case they're fancy:
+					source.groups = std::move(groups);
+					source.end_node = std::move(end_node);
+					source.last_endpoint = std::move(last_endpoint);
+
 					blank();
-					range_insert(end_iterator, source.total_size, source.begin_iterator);
-					source.~list();
+					groups.blank();
+
+					#ifdef PLF_EXCEPTIONS_SUPPORT
+						try
+						{
+					#endif
+
+					#ifdef PLF_TYPE_TRAITS_SUPPORT
+						move_elements_from(source, std::is_move_constructible<element_type>(), std::is_copy_constructible<element_type>());
+					#else
+						move_elements_from(source);
+					#endif
+
+					#ifdef PLF_EXCEPTIONS_SUPPORT
+						}
+						catch (...)
+						{
+							reset();
+							throw;
+						}
+					#endif
+
+					source.reset();
+					return;
 				}
 			}
 
@@ -1081,7 +1167,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, alloc)
+		number_of_erased_nodes(0)
 	{
 		#ifdef PLF_EXCEPTIONS_SUPPORT
 			try
@@ -1110,7 +1196,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, alloc)
+		number_of_erased_nodes(0)
 	{
 		#ifdef PLF_EXCEPTIONS_SUPPORT
 			try
@@ -1145,7 +1231,7 @@ public:
 		end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 		total_size(0),
-		node_allocator_pair(0, alloc)
+		number_of_erased_nodes(0)
 	{
 		#ifdef PLF_EXCEPTIONS_SUPPORT
 			try
@@ -1175,7 +1261,7 @@ public:
 			end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			total_size(0),
-			node_allocator_pair(0, alloc)
+			number_of_erased_nodes(0)
 		{
 			#ifdef PLF_EXCEPTIONS_SUPPORT
 				try
@@ -1202,17 +1288,25 @@ public:
 		template<plf::compatible_range<element_type> range_type>
 		list(plf::from_range_t, range_type &&rg, const allocator_type &alloc = allocator_type()):
 			allocator_type(alloc),
+			groups(alloc),
 			end_node(node_pointer_type(reinterpret_cast<node *>(&end_node)), node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			last_endpoint(NULL),
 			end_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			begin_iterator(node_pointer_type(reinterpret_cast<node *>(&end_node))),
 			total_size(0),
-			node_allocator_pair(0, alloc)
+			number_of_erased_nodes(0)
 		{
 			#ifdef PLF_EXCEPTIONS_SUPPORT
 				try
 				{
-					range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+					if constexpr (is_single_pass_range<range_type>)
+					{
+						range_insert_slow(end_iterator, std::ranges::begin(rg), std::ranges::end(rg));
+					}
+					else
+					{
+						range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+					}
 				}
 				catch(...)
 				{
@@ -1220,7 +1314,14 @@ public:
 					throw;
 				}
 			#else
-				range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+				if constexpr (is_single_pass_range<range_type>)
+				{
+					range_insert_slow(end_iterator, std::ranges::begin(rg), std::ranges::end(rg));
+				}
+				else
+				{
+					range_insert(end_iterator, static_cast<size_type>(std::ranges::distance(rg)), std::ranges::begin(rg));
+				}
 			#endif
 		}
 	#endif
@@ -1367,7 +1468,7 @@ private:
 	{
 		if (last_endpoint == groups.last_endpoint_group->beyond_end) // last_endpoint is beyond the end of a group
 		{
-			if (static_cast<size_type>(groups.last_endpoint_group - groups.block_pointer) == groups.size - 1) // ie. there are no reusable groups available at the back of group vector
+			if (static_cast<size_type>(groups.last_endpoint_group - groups.block_pointer) == groups.node_allocator_pair.size - 1) // ie. there are no reusable groups available at the back of group vector
 			{
 				groups.add_new((total_size < list_max_block_capacity()) ? static_cast<group_size_type>(total_size) : list_max_block_capacity());
 			}
@@ -1441,7 +1542,7 @@ private:
 	{
 		if (last_endpoint != NULL)
 		{
-			if (node_allocator_pair.number_of_erased_nodes == 0)
+			if (number_of_erased_nodes == 0)
 			{
 				add_group_if_necessary();
 				PLF_CONSTRUCT_NODE(last_endpoint, it.node_pointer, it.node_pointer->previous, PLF_EMPLACE_OBJECT);
@@ -1483,7 +1584,7 @@ private:
 				node_group->free_list_head = previous;
 				++(node_group->number_of_elements);
 				++total_size;
-				--node_allocator_pair.number_of_erased_nodes;
+				--number_of_erased_nodes;
 
 				it.node_pointer->previous->next = selected_node;
 				it.node_pointer->previous = selected_node;
@@ -1602,11 +1703,12 @@ public:
 
 private:
 
-	void fill(const element_type &element, group_size_type number_of_elements, const node_pointer_type position)
+	void fill(const element_type &element, const group_size_type total_number_of_elements, const node_pointer_type position)
 	{
 		const node_pointer_type starting_point = last_endpoint;
 		position->previous->next = last_endpoint;
-		groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements + number_of_elements);
+		group_size_type number_of_elements = total_number_of_elements;
+		groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements + total_number_of_elements);
 		node_pointer_type previous = position->previous;
 
 		do
@@ -1640,6 +1742,7 @@ private:
 			previous = last_endpoint++;
 		} while (--number_of_elements != 0);
 
+		total_size += total_number_of_elements;
 		previous->next = position;
 		position->previous = previous;
 	}
@@ -1648,11 +1751,12 @@ private:
 
 
 	template <class iterator_type>
-	void range_fill(iterator_type &it, group_size_type number_of_elements, const node_pointer_type position)
+	void range_fill(iterator_type &it, const group_size_type total_number_of_elements, const node_pointer_type position)
 	{
 		const node_pointer_type starting_point = last_endpoint;
 		position->previous->next = last_endpoint;
-		groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements + number_of_elements);
+		group_size_type number_of_elements = total_number_of_elements;
+		groups.last_endpoint_group->number_of_elements = static_cast<group_size_type>(groups.last_endpoint_group->number_of_elements + total_number_of_elements);
 		node_pointer_type previous = position->previous;
 
 		do
@@ -1686,6 +1790,7 @@ private:
 			previous = last_endpoint++;
 		} while (--number_of_elements != 0);
 
+		total_size += total_number_of_elements;
 		previous->next = position;
 		position->previous = previous;
 	}
@@ -1696,14 +1801,17 @@ private:
 	template <class iterator_type>
 	iterator range_insert(const const_iterator position, const size_type number_of_elements, iterator_type it)
 	{
+		if (max_size() - total_size < number_of_elements) throw std::length_error("Current size + number of elements requested > max_size()");
+
 		if (number_of_elements == 0)
 		{
-			return end_iterator;
+			return iterator(position.node_pointer);
 		}
 		else if (number_of_elements == 1)
 		{
 			return insert(position, *it);
 		}
+
 
 		reserve(total_size + number_of_elements);
 
@@ -1711,13 +1819,11 @@ private:
 		size_type remainder = number_of_elements - 1;
 		const iterator return_iterator = insert(position, *it++);
 
-		while (node_allocator_pair.number_of_erased_nodes != 0)
+		while (number_of_erased_nodes != 0)
 		{
 			insert(position, *it++);
 			if (--remainder == 0) return return_iterator;
 		}
-
-		total_size += remainder;
 
 		// then use up remainder of last_endpoint_group:
 		const group_size_type remaining_nodes_in_group = static_cast<group_size_type>(groups.last_endpoint_group->beyond_end - last_endpoint);
@@ -1761,12 +1867,12 @@ private:
 
 
 
-	template <class iterator_type>
-	iterator range_insert_slow (const const_iterator position, iterator_type first, const iterator_type last) // for input-only ranges
+	template <class iterator_type, class sentinel_type>
+	iterator range_insert_slow (const const_iterator position, iterator_type first, const sentinel_type last) // for input-only ranges, to avoid use of distance()
 	{
-		if (first == last) return end_iterator;
-		const iterator return_iterator = insert(position, *first++);
-		for (; first != last; ++first) insert(position, *first);
+		if (first == last) return iterator(position.node_pointer);
+		const iterator return_iterator = insert(position, *first);
+		while (++first != last) insert(position, *first);
 		return return_iterator;
 	}
 
@@ -1779,9 +1885,11 @@ public:
 
 	iterator insert(const const_iterator position, const size_type number_of_elements, const element_type &element)
 	{
+		if (max_size() - total_size < number_of_elements) throw std::length_error("Current size + number of elements requested > max_size()");
+
 		if (number_of_elements == 0)
 		{
-			return end_iterator;
+			return iterator(position.node_pointer);
 		}
 		else if (number_of_elements == 1)
 		{
@@ -1794,7 +1902,7 @@ public:
 		size_type remainder = number_of_elements - 1;
 		const iterator return_iterator = insert(position, element);
 
-		while (node_allocator_pair.number_of_erased_nodes != 0)
+		while (number_of_erased_nodes != 0)
 		{
 			insert(position, element);
 			if (--remainder == 0) return return_iterator;
@@ -1810,12 +1918,10 @@ public:
 			{
 				fill(element, remaining_nodes_in_group, position.node_pointer);
 				remainder -= remaining_nodes_in_group;
-				total_size += remaining_nodes_in_group;
 			}
 			else
 			{
 				fill(element, static_cast<group_size_type>(remainder), position.node_pointer);
-				total_size += remainder;
 				return return_iterator;
 			}
 		}
@@ -1831,12 +1937,10 @@ public:
 			{
 				fill(element, group_size, position.node_pointer);
 				remainder -= group_size;
-				total_size += group_size;
 			}
 			else
 			{
 				fill(element, static_cast<group_size_type>(remainder), position.node_pointer);
-				total_size += remainder;
 				break;
 			}
 		}
@@ -1950,17 +2054,17 @@ public:
 		}
 
 		--total_size;
-		++node_allocator_pair.number_of_erased_nodes;
+		++number_of_erased_nodes;
 
 
 		// find the group this element is in, starting from the last group an element to-be-erased was found in (as erasures are, for most programs, likely to be closer in proximity to previous erasures):
 		group_pointer_type node_group = groups.last_searched_group;
 
-		if (it.node_pointer < node_group->nodes || it.node_pointer >= node_group->beyond_end)
+		if (it.node_pointer < node_group->nodes || it.node_pointer >= node_group->beyond_end) // is outside of node_group block
 		{
 			// Search groups to the left and right of the last searched group, in the group vector:
 			const group_pointer_type beyond_end_group = groups.last_endpoint_group + 1;
-			group_pointer_type left = node_group - 1;
+			group_pointer_type left = node_group - (node_group != groups.block_pointer);
 			bool right_not_beyond_back = ++node_group < beyond_end_group;
 			bool left_not_beyond_front = left >= groups.block_pointer;
 
@@ -2008,7 +2112,7 @@ public:
 		else if (node_group != groups.last_endpoint_group--) // remove group (and decrement active back group)
 		{
 			const group_size_type group_size = static_cast<group_size_type>(node_group->beyond_end - node_group->nodes);
-			node_allocator_pair.number_of_erased_nodes -= group_size;
+			number_of_erased_nodes -= group_size;
 
 			#ifdef PLF_TYPE_TRAITS_SUPPORT
 				if PLF_CONSTEXPR (!std::is_trivially_destructible<node_pointer_type>::value)
@@ -2043,7 +2147,7 @@ public:
 
 			if (total_size != 0)
 			{
-				node_allocator_pair.number_of_erased_nodes -= static_cast<group_size_type>(last_endpoint - node_group->nodes);
+				number_of_erased_nodes -= static_cast<group_size_type>(last_endpoint - node_group->nodes);
 	  			last_endpoint = groups.last_endpoint_group->beyond_end;
 			}
 			else
@@ -2088,7 +2192,7 @@ public:
 
 	list & operator = (const list &source)
 	{
-		assert (&source != this);
+		if (&source == this) return *this;
 
 		#ifdef PLF_ALLOCATOR_TRAITS_SUPPORT
 			if PLF_CONSTEXPR (std::allocator_traits<allocator_type>::propagate_on_container_copy_assignment::value)
@@ -2105,9 +2209,7 @@ public:
 			}
 
 			static_cast<allocator_type &>(*this) = static_cast<const allocator_type &>(source);
-
-			// Reconstruct rebinds:
-			static_cast<node_allocator_type &>(node_allocator_pair) = node_allocator_type(*this);
+			groups.replace_allocator(static_cast<const allocator_type &>(*this));
 		}
 
 		range_assign(source.begin_iterator, source.total_size);
@@ -2128,20 +2230,18 @@ public:
 			last_endpoint = std::move(source.last_endpoint);
 			begin_iterator.node_pointer = (source.begin_iterator.node_pointer == source.end_iterator.node_pointer) ? end_iterator.node_pointer : std::move(source.begin_iterator.node_pointer);
 			total_size = source.total_size;
-			node_allocator_pair.number_of_erased_nodes = source.node_allocator_pair.number_of_erased_nodes;
-
+			number_of_erased_nodes = source.number_of_erased_nodes;
 			end_node.previous->next = begin_iterator.node_pointer->previous = end_iterator.node_pointer;
-			source.groups.blank();
 
 			#ifdef PLF_ALLOCATOR_TRAITS_SUPPORT
 				if PLF_CONSTEXPR(std::allocator_traits<allocator_type>::propagate_on_container_move_assignment::value)
 			#endif
 			{
 				static_cast<allocator_type &>(*this) = source;
-				static_cast<node_allocator_type &>(node_allocator_pair) = node_allocator_type(*this);
 			}
 
 			source.blank();
+			source.groups.blank();
 		}
 
 
@@ -2151,7 +2251,7 @@ public:
 		// Move assignment
 		list & operator = (list &&source) PLF_NOEXCEPT_MOVE_ASSIGN(allocator_type)
 		{
-			assert (&source != this);
+			if (&source == this) return *this;
 
 			// Move source values across:
 			#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT
@@ -2170,22 +2270,10 @@ public:
 				reset();
 
 				#ifdef PLF_TYPE_TRAITS_SUPPORT
-					if PLF_CONSTEXPR (!std::is_move_constructible<element_type>::value)
-					{
-						#ifdef PLF_EXCEPTIONS_SUPPORT
-							if PLF_CONSTEXPR (!std::is_copy_constructible<element_type>::value)
-							{
-								throw std::domain_error("Cannot perform move assignment, allocators are not equal and type is not copy/move-constructible.");
-							}
-						#endif
-
-						range_insert(end_iterator, source.total_size, source.begin_iterator);
-					}
-					else
+					move_elements_from(source, std::is_move_constructible<element_type>(), std::is_copy_constructible<element_type>());
+				#else
+					move_elements_from(source);
 				#endif
-				{
-					range_insert(end_iterator, source.total_size, plf::make_move_iterator(source.begin_iterator));
-				}
 
 				source.reset();
 			}
@@ -2206,13 +2294,13 @@ public:
 
 
 
-	friend bool operator == (const list &lh, const list &rh) PLF_NOEXCEPT
+	friend bool operator == (const list &lh, const list &rh)
 	{
 		if (lh.total_size != rh.total_size) return false;
 
 		for (const_iterator lh_iterator = lh.begin_iterator, rh_iterator = rh.begin_iterator; lh_iterator != lh.end_iterator; ++lh_iterator, ++rh_iterator)
 		{
-			if (*lh_iterator != *rh_iterator) return false;
+			if (!(*lh_iterator == *rh_iterator)) return false;
 		}
 
 		return true;
@@ -2220,7 +2308,7 @@ public:
 
 
 
-	friend bool operator != (const list &lh, const list &rh) PLF_NOEXCEPT
+	friend bool operator != (const list &lh, const list &rh)
 	{
 		return !(lh == rh);
 	}
@@ -2307,17 +2395,18 @@ public:
 	{
 		if (total_size < 2) return;
 
-		node_pointer_type * const node_pointers = PLF_ALLOCATE(node_pointer_allocator_type, groups.node_pointer_allocator_pair, total_size, NULL);
-		node_pointer_type *node_pointer = node_pointers;
+		node_pointer_pointer_type const node_pointers = PLF_ALLOCATE(node_pointer_allocator_type, groups.node_pointer_allocator_pair, total_size, NULL);
+		node_pointer_pointer_type node_pointer = node_pointers;
 
 		// According to the C++ standard, construction of a pointer (of any type) may not trigger an exception - hence, no try-catch blocks are necessary for constructing the pointers:
-		for (group_pointer_type current_group = groups.block_pointer; current_group != groups.last_endpoint_group; ++current_group)
+		for (group_pointer_type current_group = groups.block_pointer, end_group = groups.last_endpoint_group + 1; current_group != end_group; ++current_group)
 		{
-			const node_pointer_type end = current_group->beyond_end;
+			const node_pointer_type end = (current_group != groups.last_endpoint_group) ? current_group->beyond_end : last_endpoint;
+			node_pointer_type current_node = current_group->nodes;
 
-			if (end - current_group->nodes != current_group->number_of_elements) // If there are erased nodes present in the group
+			if (end - current_node != current_group->number_of_elements) // If there are erased nodes present in the group
 			{
-				for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+				for (; current_node != end; ++current_node)
 				{
 					if (current_node->next != NULL) // is not free list node
 					{
@@ -2327,36 +2416,46 @@ public:
 			}
 			else // If no erased nodes present we can avoid the per-node testing
 			{
-				for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+				for (; current_node != end; ++current_node)
 				{
 					PLF_CONSTRUCT(node_pointer_allocator_type, groups.node_pointer_allocator_pair, node_pointer++, current_node);
 				}
 			}
 		}
 
-		if (last_endpoint - groups.last_endpoint_group->nodes != groups.last_endpoint_group->number_of_elements) // If there are erased nodes present in the group
-		{
-			for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-			{
-				if (current_node->next != NULL)
-				{
-					PLF_CONSTRUCT(node_pointer_allocator_type, groups.node_pointer_allocator_pair, node_pointer++, current_node);
-				}
-			}
-		}
-		else
-		{
-			for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-			{
-				PLF_CONSTRUCT(node_pointer_allocator_type, groups.node_pointer_allocator_pair, node_pointer++, current_node);
-			}
-		}
 
+		node_pointer_pointer_type const back = node_pointers + total_size - 1;
+
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			try
+			{
+		#endif
 
 		#ifndef PLF_SORT_FUNCTION
 			std::sort(node_pointers, node_pointer, sort_dereferencer<comparison_function>(compare));
 		#else
 			PLF_SORT_FUNCTION(node_pointers, node_pointer, sort_dereferencer<comparison_function>(compare));
+		#endif
+
+		#ifdef PLF_EXCEPTIONS_SUPPORT
+			}
+			catch (...)
+			{
+				#ifdef PLF_TYPE_TRAITS_SUPPORT
+					if PLF_CONSTEXPR (!std::is_trivially_destructible<node_pointer_type>::value)
+				#endif
+				{
+					for(node_pointer = node_pointers + 1; node_pointer != back; ++node_pointer)
+					{
+						PLF_DESTROY(node_pointer_allocator_type, groups.node_pointer_allocator_pair, node_pointer - 1);
+					}
+
+					PLF_DESTROY(node_pointer_allocator_type, groups.node_pointer_allocator_pair, back);
+				}
+
+				PLF_DEALLOCATE(node_pointer_allocator_type, groups.node_pointer_allocator_pair, node_pointers, total_size);
+				throw;
+			}
 		#endif
 
 
@@ -2368,8 +2467,6 @@ public:
 		end_node.previous = node_pointers[total_size - 1];
 		end_node.previous->next = end_iterator.node_pointer;
 		end_node.previous->previous = node_pointers[total_size - 2];
-
-		node_pointer_type * const back = node_pointers + total_size - 1;
 
 		for(node_pointer = node_pointers + 1; node_pointer != back; ++node_pointer)
 		{
@@ -2388,6 +2485,7 @@ public:
 			if PLF_CONSTEXPR (!std::is_trivially_destructible<node_pointer_type>::value)
 		#endif
 		{
+			PLF_DESTROY(node_pointer_allocator_type, groups.node_pointer_allocator_pair, back - 1);
 			PLF_DESTROY(node_pointer_allocator_type, groups.node_pointer_allocator_pair, back);
 		}
 
@@ -2438,7 +2536,7 @@ private:
 
 	void append_process(list &source) // used by merge and splice
 	{
-		node_allocator_pair.number_of_erased_nodes += source.node_allocator_pair.number_of_erased_nodes;
+		number_of_erased_nodes += source.number_of_erased_nodes;
 
 		if (last_endpoint != groups.last_endpoint_group->beyond_end)
 		{ // Add unused nodes to group's free list
@@ -2450,7 +2548,7 @@ private:
 				groups.last_endpoint_group->free_list_head = current_node;
 			}
 
-			node_allocator_pair.number_of_erased_nodes += static_cast<size_type>(groups.last_endpoint_group->beyond_end - last_endpoint);
+			number_of_erased_nodes += static_cast<size_type>(groups.last_endpoint_group->beyond_end - last_endpoint);
 		}
 
 		groups.append(source.groups);
@@ -2466,7 +2564,7 @@ public:
 
 	void splice(iterator position, list &source)
 	{
-		assert(&source != this);
+		if (&source == this) return;
 
 		if (source.total_size == 0)
 		{
@@ -2512,15 +2610,7 @@ public:
 	template <class comparison_function>
 	void merge(list &source, comparison_function compare)
 	{
-		splice((source.total_size >= total_size) ? end_iterator : begin_iterator, source);
-		sort(compare);
-	}
-
-
-
-	void merge(list &source)
-	{
-		assert(&source != this);
+		if (&source == this) return;
 
 		if (source.total_size == 0)
 		{
@@ -2546,7 +2636,7 @@ public:
 		{
 			node_pointer_type next_node;
 
-			if (current2->element < current1->element)
+			if (compare(current2->element, current1->element))
 			{
 				next_node = current2;
 				current2 = current2->next;
@@ -2582,6 +2672,13 @@ public:
 
 
 
+	void merge(list &source)
+	{
+		merge(source, plf::less<element_type>());
+	}
+
+
+
 	#ifdef PLF_MOVE_SEMANTICS_SUPPORT
 		template <class comparison_function>
 		void merge(list &&source, comparison_function compare)
@@ -2602,28 +2699,25 @@ public:
 	void reverse() PLF_NOEXCEPT
 	{
 		// Note: current_node->next has to be read during swapping in this process anyway, so including a test to figure out whether or not a given group has erased elements within it, and thus avoid per-node tests, is actually detrimental to performance according to benchmarks. This is unlike sort() where current_node->next is not used in the rest of the process and avoiding per-node tests of it's value is therefore beneficial in benchmarks.
-		if (total_size > 1)
-		{
-			for (group_pointer_type current_group = groups.block_pointer; current_group != groups.last_endpoint_group; ++current_group)
-			{
-				const node_pointer_type end = current_group->beyond_end;
+		if (total_size <= 1) return;
 
-				for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
-				{
-					if (current_node->next != NULL) /* ie. is not free list node */ std::swap(current_node->next, current_node->previous);
+		for (group_pointer_type current_group = groups.block_pointer, end_group = groups.last_endpoint_group + 1; current_group != end_group; ++current_group)
+		{
+			const node_pointer_type end = (current_group != groups.last_endpoint_group) ? current_group->beyond_end : last_endpoint;
+
+			for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+			{
+				if (current_node->next != NULL)
+				{ // ie. is not free list node
+					std::swap(current_node->next, current_node->previous);
 				}
 			}
-
-			for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-			{
-				if (current_node->next != NULL) std::swap(current_node->next, current_node->previous);
-			}
-
-			std::swap(end_node.previous, begin_iterator.node_pointer);
-			end_node.next = begin_iterator.node_pointer; // Read by list_reverse_iterator::operator -- when decrementing rend()
-			end_node.previous->next = end_iterator.node_pointer;
-			begin_iterator.node_pointer->previous = end_iterator.node_pointer;
 		}
+
+		std::swap(end_node.previous, begin_iterator.node_pointer);
+		end_node.next = begin_iterator.node_pointer; // Read by list_reverse_iterator::operator -- when decrementing rend()
+		end_node.previous->next = end_iterator.node_pointer;
+		begin_iterator.node_pointer->previous = end_iterator.node_pointer;
 	}
 
 
@@ -2633,7 +2727,7 @@ private:
 	// Used by unique()
 	struct eq
 	{
-		bool operator() (const element_type &a, const element_type &b) const PLF_NOEXCEPT
+		bool operator() (const element_type &a, const element_type &b) const
 		{
 			return a == b;
 		}
@@ -2646,9 +2740,9 @@ public:
 	template <class comparison_function>
 	size_type unique(comparison_function compare)
 	{
-  		const size_type original_number_of_elements = total_size;
+  		const size_type original_size = total_size;
 
-		if (original_number_of_elements > 1)
+		if (original_size > 1)
 		{
 			element_type *previous = &(begin_iterator.node_pointer->element);
 
@@ -2665,7 +2759,7 @@ public:
 			}
 		}
 
-		return original_number_of_elements - total_size;
+		return original_size - total_size;
 	}
 
 
@@ -2680,76 +2774,52 @@ public:
 	template <class predicate_function>
 	size_type remove_if(predicate_function predicate)
 	{
-  		const size_type original_number_of_elements = total_size;
+		if (total_size == 0) return 0;
+  		const size_type original_size = total_size;
 
-		if (original_number_of_elements != 0)
+		for (group_pointer_type current_group = groups.block_pointer, end_group = groups.last_endpoint_group + 1; current_group != end_group; )
 		{
-			for (group_pointer_type current_group = groups.block_pointer; current_group != groups.last_endpoint_group; ++current_group)
+			group_size_type num_elements = current_group->number_of_elements;
+			const node_pointer_type end = (current_group != groups.last_endpoint_group) ? current_group->beyond_end : last_endpoint;
+			node_pointer_type current_node = current_group->nodes;
+
+			if (end - current_node != num_elements) // If there are erased nodes present in the group
 			{
-				group_size_type num_elements = current_group->number_of_elements;
-				const node_pointer_type end = current_group->beyond_end;
-
-				if (end - current_group->nodes != num_elements) // If there are erased nodes present in the group
+				for (; current_node != end; ++current_node)
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
-					{
-						if (current_node->next != NULL && predicate(current_node->element)) // is not free list node and validates predicate
-						{
-							erase(current_node);
-
-							if (--num_elements == 0) // ie. group will be empty (and removed) now - nothing left to iterate over
-							{
-								--current_group; // As current group has been removed, subsequent groups have already shifted back by one, hence, the ++ to the current group in the for loop is unnecessary, and negated here
-								break;
-							}
-						}
-					}
-				}
-				else // No erased nodes in group
-				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
-					{
-						if (predicate(current_node->element))
-						{
-							erase(current_node);
-
-							if (--num_elements == 0)
-							{
-								--current_group;
-								break;
-							}
-						}
-					}
-				}
-			}
-
-			group_size_type num_elements = groups.last_endpoint_group->number_of_elements;
-
-			if (last_endpoint - groups.last_endpoint_group->nodes != num_elements) // If there are erased nodes present in the group
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (current_node->next != NULL && predicate(current_node->element))
+					if (current_node->next != NULL && predicate(current_node->element)) // is not free list node and validates predicate
 					{
 						erase(current_node);
-						if (--num_elements == 0) break;
+
+						if (--num_elements == 0) // ie. group will be empty (and removed) now - nothing left to iterate over
+						{
+							--end_group;
+							break;
+						}
 					}
 				}
 			}
-			else
+			else // No erased nodes in group
 			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
+				for (; current_node != end; ++current_node)
 				{
 					if (predicate(current_node->element))
 					{
 						erase(current_node);
-						if (--num_elements == 0) break;
+
+						if (--num_elements == 0)
+						{
+							--end_group;
+							break;
+						}
 					}
 				}
 			}
+
+			if (num_elements != 0) ++current_group;
 		}
 
-		return original_number_of_elements - total_size;
+		return original_size - total_size;
 	}
 
 
@@ -2813,7 +2883,7 @@ public:
 
 		if (groups.block_pointer != NULL && total_size == 0)
 		{ // edge case: has been filled with elements then clear()'d - some groups may be smaller than would be desired, should be replaced
-			group_size_type end_group_size = static_cast<group_size_type>((groups.block_pointer + groups.size - 1)->beyond_end - (groups.block_pointer + groups.size - 1)->nodes);
+			group_size_type end_group_size = static_cast<group_size_type>((groups.block_pointer + groups.node_allocator_pair.size - 1)->beyond_end - (groups.block_pointer + groups.node_allocator_pair.size - 1)->nodes);
 
 			if (reserve_amount > end_group_size && end_group_size != list_max_block_capacity()) // if last group isn't large enough, remove all groups
 			{
@@ -2825,9 +2895,9 @@ public:
 				group_size_type remainder = static_cast<group_size_type>(reserve_amount - (number_of_full_groups_needed * list_max_block_capacity()));
 
 				// Remove any max_size groups which're not needed and any groups that're smaller than remainder:
-				for (group_pointer_type current_group = groups.block_pointer; current_group < groups.block_pointer + groups.size;) // note: groups.size may change during procedure so we calculate this every loop
+				for (group_pointer_type current_group = groups.block_pointer; current_group < groups.block_pointer + groups.node_allocator_pair.size;) // note: groups.node_allocator_pair.size may change during procedure so we calculate this every loop
 				{
-					const group_size_type current_group_size = static_cast<group_size_type>(groups.block_pointer->beyond_end - groups.block_pointer->nodes);
+					const group_size_type current_group_size = static_cast<group_size_type>(current_group->beyond_end - current_group->nodes);
 
 					if (number_of_full_groups_needed != 0 && current_group_size == list_max_block_capacity())
 					{
@@ -2903,7 +2973,7 @@ public:
 			reset();
 			return;
 		}
-		else if (node_allocator_pair.number_of_erased_nodes == 0 && last_endpoint == groups.last_endpoint_group->beyond_end) //edge case - currently no wasted space except for possible trailing groups
+		else if (number_of_erased_nodes == 0 && last_endpoint == groups.last_endpoint_group->beyond_end) //edge case - currently no wasted space except for possible trailing groups
 		{
 			groups.trim_unused_groups();
 			return;
@@ -3014,11 +3084,12 @@ public:
 		}
 
 		#ifdef PLF_TYPE_TRAITS_SUPPORT
-			if PLF_CONSTEXPR ((std::is_trivially_destructible<element_type>::value && std::is_trivially_constructible<element_type>::value && std::is_trivially_copy_assignable<element_type>::value) || !std::is_copy_assignable<element_type>::value)
+			if PLF_CONSTEXPR ((std::is_trivially_destructible<element_type>::value && std::is_trivially_constructible<element_type>::value) || !std::is_copy_assignable<element_type>::value)
 			{
 				clear();
 				insert(end_iterator, number_of_elements, value);
 			}
+			else
 		#endif
 		{
 			if (total_size == 0)
@@ -3130,42 +3201,28 @@ public:
 
 
 	template <class predicate_function>
-	iterator unordered_find_single(predicate_function predicate) const PLF_NOEXCEPT
+	iterator unordered_find_single(predicate_function predicate) const
 	{
 		if (total_size != 0)
 		{
-			for (group_pointer_type current_group = groups.block_pointer; current_group != groups.last_endpoint_group; ++current_group)
+			for (group_pointer_type current_group = groups.block_pointer, end_group = groups.last_endpoint_group + 1; current_group != end_group; ++current_group)
 			{
-				const node_pointer_type end = current_group->beyond_end;
+				const node_pointer_type end = (current_group != groups.last_endpoint_group) ? current_group->beyond_end : last_endpoint;
+				node_pointer_type current_node = current_group->nodes;
 
-				if (end - current_group->nodes != current_group->number_of_elements) // If there are erased nodes present in the group
+				if (end - current_node != current_group->number_of_elements) // If there are erased nodes present in the group
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+					for (; current_node != end; ++current_node)
 					{
 						if (current_node->next != NULL && predicate(current_node->element)) return iterator(current_node); // is not free list node and matches element
 					}
 				}
 				else // No erased nodes in group
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+					for (; current_node != end; ++current_node)
 					{
 						if (predicate(current_node->element)) return iterator(current_node);
 					}
-				}
-			}
-
-			if (last_endpoint - groups.last_endpoint_group->nodes != groups.last_endpoint_group->number_of_elements)
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (current_node->next != NULL && predicate(current_node->element)) return iterator(current_node);
-				}
-			}
-			else
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (predicate(current_node->element)) return iterator(current_node);
 				}
 			}
 		}
@@ -3187,15 +3244,16 @@ public:
 	{
 		list<iterator> return_list;
 
-		if (total_size != 0)
+		if (total_size != 0 && number_to_find != 0)
 		{
-			for (group_pointer_type current_group = groups.block_pointer; current_group != groups.last_endpoint_group; ++current_group)
+			for (group_pointer_type current_group = groups.block_pointer, end_group = groups.last_endpoint_group + 1; current_group != end_group; ++current_group)
 			{
-				const node_pointer_type end = current_group->beyond_end;
+				const node_pointer_type end = (current_group != groups.last_endpoint_group) ? current_group->beyond_end : last_endpoint;
+				node_pointer_type current_node = current_group->nodes;
 
 				if (end - current_group->nodes != current_group->number_of_elements)
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+					for (; current_node != end; ++current_node)
 					{
 						if (current_node->next != NULL && predicate(current_node->element))
 						{
@@ -3206,36 +3264,13 @@ public:
 				}
 				else // No erased nodes in group
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+					for (; current_node != end; ++current_node)
 					{
 						if (predicate(current_node->element))
 						{
 							return_list.push_back(iterator(current_node));
 							if (--number_to_find == 0) return return_list;
 						}
-					}
-				}
-			}
-
-			if (last_endpoint - groups.last_endpoint_group->nodes != groups.last_endpoint_group->number_of_elements)
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (current_node->next != NULL && predicate(current_node->element))
-					{
-						return_list.push_back(iterator(current_node));
-						if (--number_to_find == 0) return return_list;
-					}
-				}
-			}
-			else
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (predicate(current_node->element))
-					{
-						return_list.push_back(iterator(current_node));
-						if (--number_to_find == 0) return return_list;
 					}
 				}
 			}
@@ -3260,38 +3295,24 @@ public:
 
 		if (total_size != 0)
 		{
-			for (group_pointer_type current_group = groups.block_pointer; current_group != groups.last_endpoint_group; ++current_group)
+			for (group_pointer_type current_group = groups.block_pointer, end_group = groups.last_endpoint_group + 1; current_group != end_group; ++current_group)
 			{
-				const node_pointer_type end = current_group->beyond_end;
+				const node_pointer_type end = (current_group != groups.last_endpoint_group) ? current_group->beyond_end : last_endpoint;
+				node_pointer_type current_node = current_group->nodes;
 
-				if (end - current_group->nodes != current_group->number_of_elements)
+				if (end - current_node != current_group->number_of_elements)
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+					for (; current_node != end; ++current_node)
 					{
 						if (current_node->next != NULL && predicate(current_node->element)) return_list.push_back(iterator(current_node));
 					}
 				}
 				else // No erased nodes in group
 				{
-					for (node_pointer_type current_node = current_group->nodes; current_node != end; ++current_node)
+					for (; current_node != end; ++current_node)
 					{
 						if (predicate(current_node->element)) return_list.push_back(iterator(current_node));
 					}
-				}
-			}
-
-			if (last_endpoint - groups.last_endpoint_group->nodes != groups.last_endpoint_group->number_of_elements)
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (current_node->next != NULL && predicate(current_node->element)) return_list.push_back(iterator(current_node));
-				}
-			}
-			else
-			{
-				for (node_pointer_type current_node = groups.last_endpoint_group->nodes; current_node != last_endpoint; ++current_node)
-				{
-					if (predicate(current_node->element)) return_list.push_back(iterator(current_node));
 				}
 			}
 		}
@@ -3324,31 +3345,29 @@ public:
 
 			const node_pointer_type swap_end_node_previous = end_node.previous, swap_last_endpoint = last_endpoint;
 			const iterator swap_begin_iterator = begin_iterator;
-			const size_type swap_total_size = total_size, swap_number_of_erased_nodes = node_allocator_pair.number_of_erased_nodes;
+			const size_type swap_total_size = total_size, swap_number_of_erased_nodes = number_of_erased_nodes;
 
 			last_endpoint = source.last_endpoint;
 			end_node.next = begin_iterator.node_pointer = (source.begin_iterator.node_pointer != source.end_iterator.node_pointer) ? source.begin_iterator.node_pointer : end_iterator.node_pointer;
 			end_node.previous = (source.begin_iterator.node_pointer != source.end_iterator.node_pointer) ? source.end_node.previous : end_iterator.node_pointer;
 			end_node.previous->next = begin_iterator.node_pointer->previous = end_iterator.node_pointer;
 			total_size = source.total_size;
-			node_allocator_pair.number_of_erased_nodes = source.node_allocator_pair.number_of_erased_nodes;
+			number_of_erased_nodes = source.number_of_erased_nodes;
 
 			source.last_endpoint = swap_last_endpoint;
 			source.end_node.next = source.begin_iterator.node_pointer = (swap_begin_iterator.node_pointer != end_iterator.node_pointer) ? swap_begin_iterator.node_pointer : source.end_iterator.node_pointer;
 			source.end_node.previous = (swap_begin_iterator.node_pointer != end_iterator.node_pointer) ? swap_end_node_previous : source.end_iterator.node_pointer;
 			source.end_node.previous->next = source.begin_iterator.node_pointer->previous = source.end_iterator.node_pointer;
 			source.total_size = swap_total_size;
-			source.node_allocator_pair.number_of_erased_nodes = swap_number_of_erased_nodes;
+			source.number_of_erased_nodes = swap_number_of_erased_nodes;
 
 			#ifdef PLF_IS_ALWAYS_EQUAL_SUPPORT
 				if PLF_CONSTEXPR (std::allocator_traits<allocator_type>::propagate_on_container_swap::value && !std::allocator_traits<allocator_type>::is_always_equal::value)
 			#endif
 			{
 				std::swap(static_cast<allocator_type &>(source), static_cast<allocator_type &>(*this));
-
-				// Reconstruct rebinds for swapped allocators:
-				static_cast<node_allocator_type &>(node_allocator_pair) = node_allocator_type(*this);
-				static_cast<node_allocator_type &>(source.node_allocator_pair) = node_allocator_type(source);
+				groups.replace_allocator(static_cast<allocator_type &>(*this));
+				source.groups.replace_allocator(static_cast<allocator_type &>(source));
 			} // else: undefined behaviour, as per standard
 		}
 	}
@@ -3361,6 +3380,8 @@ public:
 	{
 	private:
 		typedef typename list::node_pointer_type node_pointer_type;
+		struct disabled_conversion_type { node_pointer_type node_pointer; };
+		typedef typename plf::conditional<is_const, list_iterator<false>, disabled_conversion_type>::type const_conversion_type;
 
 		#ifdef PLF_DEFAULT_SUPPORT
 			node_pointer_type node_pointer {NULL};
@@ -3379,6 +3400,10 @@ public:
 		typedef typename plf::conditional<is_const, typename list::const_reference, typename list::reference>::type	reference;
 
 		friend class list;
+		friend class list_iterator<false>;
+		friend class list_iterator<true>;
+		friend class list_reverse_iterator<false>;
+		friend class list_reverse_iterator<true>;
 
 
 
@@ -3481,7 +3506,7 @@ public:
 			template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 			list_iterator(const list_iterator<false> &source) PLF_NOEXCEPT: node_pointer(source.node_pointer) {}
 		#else
-			list_iterator(const list_iterator<!is_const> &source) PLF_NOEXCEPT: node_pointer(source.node_pointer) {}
+			list_iterator(const const_conversion_type &source) PLF_NOEXCEPT: node_pointer(source.node_pointer) {}
 		#endif
 
 
@@ -3502,7 +3527,7 @@ public:
 			template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 			list_iterator & operator = (const list_iterator<false> &rh) PLF_NOEXCEPT
 		#else
-			list_iterator & operator = (const list_iterator<!is_const> &rh) PLF_NOEXCEPT
+			list_iterator & operator = (const const_conversion_type &rh) PLF_NOEXCEPT
 		#endif
 		{
 			node_pointer = rh.node_pointer;
@@ -3525,7 +3550,7 @@ public:
 				template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 				list_iterator(list_iterator<false> &&source) PLF_NOEXCEPT: node_pointer(std::move(source.node_pointer)) {}
 			#else
-				list_iterator(list_iterator<!is_const> &&source) PLF_NOEXCEPT: node_pointer(std::move(source.node_pointer)) {}
+				list_iterator(const_conversion_type &&source) PLF_NOEXCEPT: node_pointer(std::move(source.node_pointer)) {}
 			#endif
 
 
@@ -3535,7 +3560,7 @@ public:
 				= default;
 			#else
 				{
-					node_pointer = source.node_pointer;
+					node_pointer = rh.node_pointer;
 					return *this;
 				}
 			#endif
@@ -3546,7 +3571,7 @@ public:
 				template <bool is_const_it = is_const, class = typename plf::enable_if<is_const_it>::type >
 				list_iterator & operator = (list_iterator<false> &&rh) PLF_NOEXCEPT
 			#else
-				list_iterator & operator = (list_iterator<!is_const> &&rh) PLF_NOEXCEPT
+				list_iterator & operator = (const_conversion_type &&rh) PLF_NOEXCEPT
 			#endif
 			{
 				node_pointer = std::move(rh.node_pointer);
@@ -3584,6 +3609,8 @@ public:
 		typedef typename plf::conditional<is_const_r, typename list::const_reference, typename list::reference>::type	reference;
 
 		friend class list;
+		friend class list_reverse_iterator<false>;
+		friend class list_reverse_iterator<true>;
 
 
 		bool operator == (const list_reverse_iterator rh) const PLF_NOEXCEPT
@@ -3705,7 +3732,6 @@ public:
 			= default;
 		#else
 			{
-				assert (&source != this);
 				node_pointer = source.node_pointer;
 				return *this;
 			}
@@ -3780,7 +3806,6 @@ public:
 				= default;
 			#else
 				{
-					assert (&source != this);
 					node_pointer = std::move(source.node_pointer);
 					return *this;
 				}
@@ -3795,7 +3820,6 @@ public:
 				list_reverse_iterator& operator = (list_reverse_iterator<!is_const_r> &&source) PLF_NOEXCEPT
 			#endif
 			{
-				assert (&source != this);
 				node_pointer = std::move(source.node_pointer);
 				return *this;
 			}
@@ -3855,7 +3879,6 @@ namespace std
 
 
 #undef PLF_CONSTRUCT_NODE
-#undef PLF_TO_ADDRESS
 
 
 #ifdef PLF_LIST_DEFINES
